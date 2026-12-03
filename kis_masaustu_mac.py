@@ -54,6 +54,7 @@ from PyQt6.QtWidgets import (
 
 APP_NAME = "KisMasaustu"
 BUNDLE_ID = "com.kismasaustu.app"
+OVERLAY_TITLE = "KisMasaustu_Overlay_Mac"
 IPC_SERVER_NAME = "KisMasaustu_macOS_IPC_v3"
 SETTINGS_DIR = os.path.expanduser(f"~/Library/Application Support/{APP_NAME}")
 SETTINGS_PATH = os.path.join(SETTINGS_DIR, "settings.json")
@@ -214,7 +215,6 @@ IGNORED_OWNERS = {
     "Wallpaper",
 }
 
-# macOS sanal tuş kodları (Control + Option + A / S / P / B / C)
 MAC_KEYCODES = {"A": 0, "S": 1, "B": 11, "C": 8, "P": 35}
 
 
@@ -352,6 +352,7 @@ class Snowball:
     anchor_wid: int | None = None
     rel_x: float = 0.0
     stacked_on_id: int | None = None
+    missing_ticks: int = 0
 
 
 @dataclass
@@ -374,6 +375,8 @@ class Snowman:
     spawn_anim: float = 0.0
     wobble_angle: float = 0.0
     wobble_vel: float = 0.0
+    vy: float = 0.0
+    missing_ticks: int = 0
 
 
 @dataclass
@@ -1095,6 +1098,7 @@ class WinterOverlay(QWidget):
 
     def __init__(self, ipc_server: QLocalServer):
         super().__init__()
+        self.setWindowTitle(OVERLAY_TITLE)
         self.ipc_server = ipc_server
         self.ipc_server.newConnection.connect(self._on_ipc_connection)
 
@@ -1204,6 +1208,29 @@ class WinterOverlay(QWidget):
         self.ui_sync_timer = QTimer(self)
         self.ui_sync_timer.timeout.connect(self._sync_settings_ui_if_open)
         self.ui_sync_timer.start(500)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(120, self._configure_mac_window)
+
+    def _configure_mac_window(self) -> None:
+        """Katmanın tıklamayla gizlenmemesini ve tüm Spaces masaüstlerinde sabit kalmasını sağlar."""
+        try:
+            behavior = (
+                AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                | AppKit.NSWindowCollectionBehaviorStationary
+                | AppKit.NSWindowCollectionBehaviorIgnoresCycle
+                | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+            )
+            for ns_win in AppKit.NSApp().windows():
+                if ns_win.title() == OVERLAY_TITLE:
+                    ns_win.setHidesOnDeactivate_(False)
+                    ns_win.setIgnoresMouseEvents_(True)
+                    ns_win.setLevel_(Quartz.kCGFloatingWindowLevel)
+                    ns_win.setCollectionBehavior_(behavior)
+                    break
+        except Exception:
+            pass
 
     def closeEvent(self, event):
         save_settings(self.settings)
@@ -1552,17 +1579,34 @@ class WinterOverlay(QWidget):
                 self._shed_window_snow_physics(self.window_snow[gone_wid], 0.0, 2.0, gone=True)
                 del self.window_snow[gone_wid]
 
+        # Pencere üstündeki kar topları: ekran dışına kayma ve anlık kaybolma koruması
         for b in self.snowballs:
             if b.mode == "RESTING" and b.anchor_wid is not None:
                 st = self.window_snow.get(b.anchor_wid)
-                if st is None:
-                    b.anchor_wid, b.stacked_on_id, b.mode = None, None, "FALLING"
+                offscreen = (
+                    st is None
+                    or st.right < 40.0
+                    or st.left > self.w - 40.0
+                    or st.top < 20.0
+                    or st.top > self.ground_y + 10.0
+                )
+                if offscreen:
+                    b.missing_ticks += 1
+                    if b.missing_ticks >= 5:
+                        b.anchor_wid = None
+                        b.stacked_on_id = None
+                        b.missing_ticks = 0
+                        b.x = max(b.radius + 10.0, min(self.w - b.radius - 10.0, b.x))
+                        b.mode = "FALLING"
                 else:
+                    b.missing_ticks = 0
                     dx, dy = deltas.get(b.anchor_wid, (0.0, 0.0))
                     if math.hypot(dx, dy) > 22.0:
                         b.anchor_wid, b.stacked_on_id, b.vx, b.vy, b.mode = None, None, -dx * 0.18, -1.5, "FALLING"
                     elif b.stacked_on_id is None:
-                        b.x = st.left + b.rel_x
+                        max_rel = max(b.radius, (st.right - st.left) - b.radius)
+                        b.rel_x = max(b.radius, min(max_rel, b.rel_x))
+                        b.x = max(b.radius + 10.0, min(self.w - b.radius - 10.0, st.left + b.rel_x))
                         b.y = st.top - b.radius
 
         by_id = {b.bid: b for b in self.snowballs}
@@ -1575,16 +1619,31 @@ class WinterOverlay(QWidget):
                     b.x = below.x
                     b.y = below.y - below.radius - b.radius * 0.78
 
+        # Kardan adamlar: pencere ekran dışına kayarsa serbest kalıp Dock üstüne iner (kaybolmaz)
         for sm in self.snowmen:
             if sm.anchor_wid is not None:
                 st = self.window_snow.get(sm.anchor_wid)
-                if st is None:
-                    sm.anchor_wid = None
-                    sm.base_y = self.ground_y
+                offscreen = (
+                    st is None
+                    or st.right < 40.0
+                    or st.left > self.w - 40.0
+                    or st.top < 20.0
+                    or st.top > self.ground_y + 10.0
+                )
+                if offscreen:
+                    sm.missing_ticks += 1
+                    if sm.missing_ticks >= 5:
+                        sm.anchor_wid = None
+                        sm.missing_ticks = 0
+                        sm.x = max(sm.r_bot + 14.0, min(self.w - sm.r_bot - 14.0, sm.x))
                 else:
+                    sm.missing_ticks = 0
                     dx, _dy = deltas.get(sm.anchor_wid, (0.0, 0.0))
-                    sm.x = st.left + sm.rel_x
+                    max_rel = max(sm.r_bot, (st.right - st.left) - sm.r_bot)
+                    sm.rel_x = max(sm.r_bot, min(max_rel, sm.rel_x))
+                    sm.x = max(sm.r_bot + 10.0, min(self.w - sm.r_bot - 10.0, st.left + sm.rel_x))
                     sm.base_y = st.top
+                    sm.vy = 0.0
                     if abs(dx) > 2.5:
                         sm.wobble_vel += -dx * 0.45
 
@@ -1631,7 +1690,7 @@ class WinterOverlay(QWidget):
         r_mid = max(13.0, min(19.0, min(radii[1], r_bot * 0.82)))
         r_top = max(10.0, min(15.0, min(radii[2], r_mid * 0.80)))
         sm = Snowman(
-            x=bot.x,
+            x=max(r_bot + 10.0, min(self.w - r_bot - 10.0, bot.x)),
             base_y=bot.y + bot.radius,
             r_bot=r_bot,
             r_mid=r_mid,
@@ -1667,7 +1726,7 @@ class WinterOverlay(QWidget):
             for b in reversed(self.snowballs):
                 if b.mode == "RESTING" and b.bid not in stacked_parents:
                     if math.hypot(nx - b.x, ny - b.y) <= b.radius + 14.0:
-                        b.mode, b.anchor_wid, b.stacked_on_id = "CARRIED", None, None
+                        b.mode, b.anchor_wid, b.stacked_on_id, b.missing_ticks = "CARRIED", None, None, 0
                         self.active_ball = b
                         break
 
@@ -1769,7 +1828,7 @@ class WinterOverlay(QWidget):
                     ty = other.y - other.radius - b.radius * 0.78
                     if b.vy >= 0 and (ty - 14.0) <= b.y <= (other.y + 4.0):
                         b.x, b.y, b.vx, b.vy, b.mode = other.x, ty, 0.0, 0.0, "RESTING"
-                        b.stacked_on_id, b.anchor_wid, b.rel_x = other.bid, other.anchor_wid, other.rel_x
+                        b.stacked_on_id, b.anchor_wid, b.rel_x, b.missing_ticks = other.bid, other.anchor_wid, other.rel_x, 0
                         stacked_parents.add(other.bid)
                         landed = True
                         if other.stacked_on_id is not None:
@@ -1785,14 +1844,14 @@ class WinterOverlay(QWidget):
                 for wid, l, t, r, _bw in self.windows_z_order:
                     if (l + 8.0) <= b.x <= (r - 8.0) and 28.0 <= t < self.ground_y - 25.0:
                         if (t - b.radius - 8.0) <= b.y <= (t - b.radius + 14.0):
-                            b.y, b.vx, b.vy, b.mode, b.anchor_wid, b.rel_x = t - b.radius, 0.0, 0.0, "RESTING", wid, b.x - l
+                            b.y, b.vx, b.vy, b.mode, b.anchor_wid, b.rel_x, b.missing_ticks = t - b.radius, 0.0, 0.0, "RESTING", wid, b.x - l, 0
                             landed = True
                             break
             if landed:
                 continue
 
             if b.y >= self.ground_y - b.radius:
-                b.y, b.vx, b.vy, b.mode, b.anchor_wid = self.ground_y - b.radius, 0.0, 0.0, "RESTING", None
+                b.y, b.vx, b.vy, b.mode, b.anchor_wid, b.missing_ticks = self.ground_y - b.radius, 0.0, 0.0, "RESTING", None, 0
 
     def _try_land_on_window(self, flake: Snowflake) -> bool:
         if not self.settings["window_snow_enabled"]:
@@ -1915,6 +1974,12 @@ class WinterOverlay(QWidget):
             sm.spawn_anim = min(1.0, sm.spawn_anim + dt * 3.8)
             sm.wobble_vel += (-sm.wobble_angle * 28.0 - sm.wobble_vel * 5.2) * dt
             sm.wobble_angle += sm.wobble_vel * dt
+            if sm.anchor_wid is None and sm.base_y < self.ground_y:
+                sm.vy = min(12.0, sm.vy + 0.38 * step)
+                sm.base_y = min(self.ground_y, sm.base_y + sm.vy * step)
+                if sm.base_y >= self.ground_y:
+                    sm.vy = 0.0
+            sm.x = max(sm.r_bot + 10.0, min(self.w - sm.r_bot - 10.0, sm.x))
 
         sparkle_accent = QColor(self.settings["sparkle_color"])
 
